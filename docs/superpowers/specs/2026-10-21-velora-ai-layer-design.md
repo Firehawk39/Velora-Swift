@@ -29,7 +29,7 @@ The **Velora AI Layer** transforms Velora into a fully AI-powered private music 
    - The AI **never** modifies, re-tags, moves, or deletes any original audio files.
 3. **100% Local / Zero Outgoing Internet Requirement:**
    - No external APIs (no OpenAI, no Anthropic, no cloud embeddings).
-   - Everything runs locally on the Umbrel server and communicates with Velora over the local home Wi-Fi/LAN (or VPN/Tailscale).
+   - Everything runs locally on the Umbrel server and communicates with Velora over the local home Wi-Fi/LAN (or VPN).
    - All machine learning inference (LLM, CLAP embeddings, Essentia acoustic feature extraction) runs on Umbrel.
 4. **Golden Standard of Quality (Client App):**
    - **0ms Main-Thread Render Guarantee:** Telemetry reporting and WebSocket communication run on detached background actors; zero synchronous disk or network calls on the UI thread.
