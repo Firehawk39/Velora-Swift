@@ -946,22 +946,26 @@ final class FanartManager: ObservableObject {
         index: Int,
         allowNetwork: Bool
     ) {
-        let writeNegativeCacheAndProceed: @MainActor @Sendable () -> Void = { [weak self] in
+        let finishAndProceed: @MainActor @Sendable (Bool) -> Void = { [weak self] allowNegativeCache in
             guard let self = self else { return }
-            AppLogger.shared.log("[Fanart] No 1080p backdrop on Fanart or TheAudioDB for \(artist). Negative caching in registry.")
-            AssetRegistry.shared.markBackdropUnavailable(key: key)
-            AssetRegistry.shared.markBackdropUnavailable(key: resolvedMBID)
+            if allowNegativeCache {
+                AppLogger.shared.log("[Fanart] No 1080p backdrop on Fanart or TheAudioDB for \(artist). Negative caching in registry.")
+                AssetRegistry.shared.markBackdropUnavailable(key: key)
+                AssetRegistry.shared.markBackdropUnavailable(key: resolvedMBID)
+            } else {
+                AppLogger.shared.log("[Fanart] No 1080p backdrop on Fanart or TheAudioDB for \(artist) (transient lookup failure — skipping negative cache).")
+            }
             self.activeBackdropFetches.remove(key)
             self.fetchBackdropRecursive(artists: artists, index: index + 1, artistId: nil, providedMbid: nil, allowNetwork: allowNetwork)
         }
 
-        let fetchTadbFallback: @MainActor @Sendable () -> Void = { [weak self] in
+        let fetchTadbFallback: @MainActor @Sendable (Bool) -> Void = { [weak self] allowNegativeCache in
             guard let self = self else { return }
             self.fetchFromTheAudioDB(artistName: artist, mbid: resolvedMBID, priority: URLSessionTask.highPriority) { [weak self] result in
                 guard let self = self else { return }
                 let candidates = result.backdropUrls
                 guard !candidates.isEmpty else {
-                    writeNegativeCacheAndProceed()
+                    finishAndProceed(allowNegativeCache)
                     return
                 }
                 self.tryDownloadTadb1080pBackdrop(
@@ -986,7 +990,7 @@ final class FanartManager: ObservableObject {
                         self.currentClearLogoArtist = artist
                         self.fetchClearLogo(for: [artist], artistId: (artist == primaryArtist ? artistId : nil), mbid: (artist == primaryArtist ? resolvedMBID : nil))
                     } else {
-                        writeNegativeCacheAndProceed()
+                        finishAndProceed(allowNegativeCache)
                     }
                 }
             }
@@ -994,7 +998,7 @@ final class FanartManager: ObservableObject {
 
         guard let apiKey = self.fanartApiKey, !apiKey.isEmpty else {
             AppLogger.shared.log("[Fanart] API key not configured, checking TheAudioDB for strict 1080p backdrop.")
-            fetchTadbFallback()
+            fetchTadbFallback(true)
             return
         }
 
@@ -1028,15 +1032,17 @@ final class FanartManager: ObservableObject {
                     let primary = extractPrimaryArtist(artist)
                     self.mbidCache.removeValue(forKey: primary)
                     self.mbidCache.removeValue(forKey: artist)
-                    self.getMBIDSafe(for: artist, priority: URLSessionTask.highPriority) { [weak self] mbResult in
+                    self.getMBIDSafe(for: artist, priority: URLSessionTask.highPriority, bypassCache: true) { [weak self] mbResult in
                         guard let self = self else { return }
                         Task { @MainActor in
-                            if case .found(let healedMbid) = mbResult, healedMbid != resolvedMBID {
+                            switch mbResult {
+                            case .found(let healedMbid) where healedMbid != resolvedMBID:
                                 AppLogger.shared.log("[Fanart] Self-healing MBID for \(artist): replaced invalid MBID \(resolvedMBID) with true artist MBID \(healedMbid)")
                                 let sidecarUrl = self.backdropDir.appendingPathComponent(key + ".mbid")
                                 try? healedMbid.write(to: sidecarUrl, atomically: true, encoding: .utf8)
                                 self.mbidCache[artist] = healedMbid
                                 self.mbidCache[primary] = healedMbid
+                                self.updateCanonicalMBID(healedMbid, for: primary)
 
                                 // Retry Fanart query immediately with the healed MBID
                                 self.executeFanartQuery(
@@ -1051,16 +1057,19 @@ final class FanartManager: ObservableObject {
                                     index: index,
                                     allowNetwork: allowNetwork
                                 )
-                                return
+                            case .networkError:
+                                // Transient MusicBrainz failure / 503 cooldown: try TheAudioDB, NEVER poison negative cache.
+                                AppLogger.shared.log("[Fanart] MusicBrainz unavailable during self-healing for \(artist); falling back to TheAudioDB without negative caching.")
+                                fetchTadbFallback(false)
+                            case .found, .notFound:
+                                // Genuine 404 on Fanart with real MBID, or MusicBrainz has no better MBID -> Fall back to TheAudioDB 1080p
+                                fetchTadbFallback(true)
                             }
-
-                            // Genuine 404 on Fanart with real MBID, or MusicBrainz has no better MBID -> Fall back to TheAudioDB 1080p
-                            fetchTadbFallback()
                         }
                     }
                 } else {
                     // Fall back to TheAudioDB 1080p
-                    fetchTadbFallback()
+                    fetchTadbFallback(true)
                 }
             } else {
                 AppLogger.shared.log("[Fanart] Fetch failed/rate-limited for \(artist)")
@@ -2101,38 +2110,40 @@ final class FanartManager: ObservableObject {
 
     /// Tri-state MBID resolver that distinguishes "not found" from "network error".
     /// Callers MUST only write negative cache markers on `.notFound`, never on `.networkError`.
-    nonisolated private func getMBIDSafe(for artistName: String, priority: Float = URLSessionTask.defaultPriority, completion: @escaping @Sendable @MainActor (MBIDResult) -> Void) {
+    nonisolated private func getMBIDSafe(for artistName: String, priority: Float = URLSessionTask.defaultPriority, bypassCache: Bool = false, completion: @escaping @Sendable @MainActor (MBIDResult) -> Void) {
         let primary = extractPrimaryArtist(artistName)
         
         Task { @MainActor in
-            if let cached = FanartManager.shared.mbidCache[primary] {
-                if cached == "NOT_FOUND" {
-                    completion(.notFound)
+            if !bypassCache {
+                if let cached = FanartManager.shared.mbidCache[primary] {
+                    if cached == "NOT_FOUND" {
+                        completion(.notFound)
+                        return
+                    }
+                    completion(.found(cached))
                     return
                 }
-                completion(.found(cached))
-                return
-            }
-            if AssetRegistry.shared.isArtistUnavailable(artistName: primary) {
-                FanartManager.shared.mbidCache[primary] = "NOT_FOUND"
-                completion(.notFound)
-                return
-            }
-            if let indexed = FanartManager.shared.getCanonicalMBID(for: primary) ?? FanartManager.shared.getCanonicalMBID(for: artistName), !indexed.isEmpty {
-                FanartManager.shared.mbidCache[primary] = indexed
-                completion(.found(indexed))
-                return
-            }
-            if let mbCached = MusicBrainzManager.shared.getCachedMBID(for: primary), !mbCached.isEmpty {
-                if mbCached == "NOT_FOUND" {
+                if AssetRegistry.shared.isArtistUnavailable(artistName: primary) {
                     FanartManager.shared.mbidCache[primary] = "NOT_FOUND"
                     completion(.notFound)
                     return
                 }
-                FanartManager.shared.mbidCache[primary] = mbCached
-                FanartManager.shared.updateCanonicalMBID(mbCached, for: primary)
-                completion(.found(mbCached))
-                return
+                if let indexed = FanartManager.shared.getCanonicalMBID(for: primary) ?? FanartManager.shared.getCanonicalMBID(for: artistName), !indexed.isEmpty {
+                    FanartManager.shared.mbidCache[primary] = indexed
+                    completion(.found(indexed))
+                    return
+                }
+                if let mbCached = MusicBrainzManager.shared.getCachedMBID(for: primary), !mbCached.isEmpty {
+                    if mbCached == "NOT_FOUND" {
+                        FanartManager.shared.mbidCache[primary] = "NOT_FOUND"
+                        completion(.notFound)
+                        return
+                    }
+                    FanartManager.shared.mbidCache[primary] = mbCached
+                    FanartManager.shared.updateCanonicalMBID(mbCached, for: primary)
+                    completion(.found(mbCached))
+                    return
+                }
             }
             
             // Deduplicate in-flight requests

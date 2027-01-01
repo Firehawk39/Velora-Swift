@@ -681,15 +681,14 @@ final class PlaybackManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
         }
 
-        let navAlbum = client.albums.first(where: { $0.id == track.albumId })
-        var resolvedMbid: String? = track.musicBrainzId ?? navAlbum?.musicBrainzId
-        if resolvedMbid == nil {
-            let rawArtist = track.artist ?? ""
-            resolvedMbid = MusicBrainzManager.shared.getCachedMBID(for: rawArtist)
-                ?? MusicBrainzManager.shared.getCachedMBID(for: primaryArtist)
-                ?? FanartManager.shared.getCanonicalMBID(for: rawArtist)
-                ?? FanartManager.shared.getCanonicalMBID(for: primaryArtist)
-        }
+        // Pillar 1: Use cached canonical ARTIST MBIDs only — never pass track.musicBrainzId
+        // (recording MBID) or album.musicBrainzId (release MBID) to Fanart.tv.
+        let rawArtist = track.artist ?? ""
+        let cachedArtistMbid = MusicBrainzManager.shared.getCachedMBID(for: rawArtist)
+            ?? MusicBrainzManager.shared.getCachedMBID(for: primaryArtist)
+            ?? FanartManager.shared.getCanonicalMBID(for: rawArtist)
+            ?? FanartManager.shared.getCanonicalMBID(for: primaryArtist)
+        let resolvedMbid: String? = (cachedArtistMbid?.isEmpty == false && cachedArtistMbid != "NOT_FOUND") ? cachedArtistMbid : nil
 
         FanartManager.shared.fetchBackdrop(for: track.allArtists, artistId: effectiveArtistId, mbid: resolvedMbid)
         FanartManager.shared.fetchClearLogo(for: track.allArtists, artistId: effectiveArtistId, mbid: resolvedMbid)
