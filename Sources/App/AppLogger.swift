@@ -249,7 +249,6 @@ public actor DiagnosticJournal {
 public final class AppLogger: @unchecked Sendable, ObservableObject {
     public static let shared = AppLogger()
 
-    public typealias LogEntry = Velora.LogEntry
     public typealias LogLevel = LogEntry.LogLevel
 
     @MainActor @Published public private(set) var logs: [LogEntry] = []

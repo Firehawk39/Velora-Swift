@@ -186,7 +186,7 @@ extension NavidromeClient {
                 let decoded = try JSONDecoder().decode(SubsonicResponse.self, from: data)
                 let rawSongs = decoded.subsonicResponse?.album?.song ?? []
 
-                Task { @MainActor [weak self] in
+                Task { @MainActor [weak self = self] in
                     guard let self = self else { completion([]); return }
                     let tracks = rawSongs.map { s in
                         let t = Track(
